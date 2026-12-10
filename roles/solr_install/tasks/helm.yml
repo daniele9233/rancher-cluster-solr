@@ -1,0 +1,57 @@
+---
+- name: Controlla se Helm è disponibile sul manager
+  ansible.builtin.stat:
+    path: "{{ solr_helm_binary }}"
+  register: solr_helm_stat
+
+- name: Installa Helm sul manager
+  when: not solr_helm_stat.stat.exists and not ansible_check_mode
+  vars:
+    solr_helm_architecture: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[solr_helm_platform.ansible_facts.ansible_architecture] }}"
+    solr_helm_archive: "https://get.helm.sh/helm-{{ solr_helm_version }}-linux-{{ solr_helm_architecture }}.tar.gz"
+  block:
+    - name: Rileva l'architettura del manager
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - architecture
+        filter: ansible_architecture
+      register: solr_helm_platform
+
+    - name: Crea una directory temporanea per Helm
+      ansible.builtin.tempfile:
+        state: directory
+      register: solr_helm_tmp
+
+    - name: Scarica Helm e verifica SHA-256
+      ansible.builtin.get_url:
+        url: "{{ solr_helm_archive }}"
+        checksum: "sha256:{{ solr_helm_archive }}.sha256sum"
+        dest: "{{ solr_helm_tmp.path }}/helm.tar.gz"
+        mode: "0600"
+
+    - name: Estrai Helm
+      ansible.builtin.unarchive:
+        src: "{{ solr_helm_tmp.path }}/helm.tar.gz"
+        dest: "{{ solr_helm_tmp.path }}"
+        remote_src: true
+
+    - name: Installa il binario Helm
+      ansible.builtin.copy:
+        src: "{{ solr_helm_tmp.path }}/linux-{{ solr_helm_architecture }}/helm"
+        dest: "{{ solr_helm_binary }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+  always:
+    - name: Rimuovi i file temporanei di Helm
+      ansible.builtin.file:
+        path: "{{ solr_helm_tmp.path }}"
+        state: absent
+      when: solr_helm_tmp.path is defined
+
+- name: Assicura la disponibilità di PyYAML per i moduli Helm
+  ansible.builtin.package:
+    name: python3-yaml
+    state: present

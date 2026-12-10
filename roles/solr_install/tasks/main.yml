@@ -1,10 +1,26 @@
 ---
+- name: Leggi il contesto dal kubeconfig RKE2 del manager downstream
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - config
+      - current-context
+  register: solr_current_context
+  check_mode: false
+  changed_when: false
+  when: solr_kube_context | length == 0
+
+- name: Seleziona il contesto Kubernetes per Solr
+  ansible.builtin.set_fact:
+    solr_effective_context: "{{ solr_kube_context or solr_current_context.stdout }}"
+
 - name: Verifica accesso al cluster e disponibilità della classe Ingress
   ansible.builtin.command:
     argv:
       - kubectl
       - "--kubeconfig={{ solr_kubeconfig }}"
-      - "--context={{ solr_kube_context }}"
+      - "--context={{ solr_effective_context }}"
       - get
       - ingressclass
       - "{{ solr_ingress_class }}"
@@ -16,7 +32,7 @@
     argv:
       - kubectl
       - "--kubeconfig={{ solr_kubeconfig }}"
-      - "--context={{ solr_kube_context }}"
+      - "--context={{ solr_effective_context }}"
       - "--namespace={{ solr_namespace }}"
       - get
       - secret
@@ -28,19 +44,24 @@
   failed_when: solr_tls_secret_type.rc != 0 or solr_tls_secret_type.stdout != 'kubernetes.io/tls'
   when: solr_ingress_tls_secret | length > 0
 
+- name: Prepara Helm sul manager downstream
+  ansible.builtin.import_tasks: helm.yml
+
 - name: Registra il repository Helm di Apache Solr
   kubernetes.core.helm_repository:
+    binary_path: "{{ solr_helm_binary }}"
     repo_name: apache-solr
     repo_url: "{{ solr_chart_repository }}"
 
 - name: Installa Solr Operator e ZooKeeper Operator
   kubernetes.core.helm:
+    binary_path: "{{ solr_helm_binary }}"
     release_name: solr-operator
     chart_ref: apache-solr/solr-operator
     chart_version: "{{ solr_chart_version }}"
     release_namespace: "{{ solr_operator_namespace }}"
     kubeconfig: "{{ solr_kubeconfig }}"
-    context: "{{ solr_kube_context }}"
+    context: "{{ solr_effective_context }}"
     create_namespace: true
     wait: true
     timeout: "{{ solr_wait_timeout }}"
@@ -54,7 +75,7 @@
     argv:
       - kubectl
       - "--kubeconfig={{ solr_kubeconfig }}"
-      - "--context={{ solr_kube_context }}"
+      - "--context={{ solr_effective_context }}"
       - wait
       - "--for=condition=Established"
       - "--timeout={{ solr_wait_timeout }}"
@@ -64,12 +85,13 @@
 
 - name: Installa SolrCloud con storage persistente e autenticazione Basic
   kubernetes.core.helm:
+    binary_path: "{{ solr_helm_binary }}"
     release_name: solr
     chart_ref: apache-solr/solr
     chart_version: "{{ solr_chart_version }}"
     release_namespace: "{{ solr_namespace }}"
     kubeconfig: "{{ solr_kubeconfig }}"
-    context: "{{ solr_kube_context }}"
+    context: "{{ solr_effective_context }}"
     create_namespace: true
     wait: true
     timeout: "{{ solr_wait_timeout }}"
@@ -93,7 +115,7 @@
     argv:
       - kubectl
       - "--kubeconfig={{ solr_kubeconfig }}"
-      - "--context={{ solr_kube_context }}"
+      - "--context={{ solr_effective_context }}"
       - "--namespace={{ solr_namespace }}"
       - wait
       - "--for=jsonpath={.status.readyReplicas}={{ solr_replicas }}"
@@ -106,7 +128,7 @@
     argv:
       - kubectl
       - "--kubeconfig={{ solr_kubeconfig }}"
-      - "--context={{ solr_kube_context }}"
+      - "--context={{ solr_effective_context }}"
       - "--namespace={{ solr_namespace }}"
       - apply
       - -f

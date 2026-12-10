@@ -1,6 +1,8 @@
 ---
-solr_kube_context: iacdevops
-solr_kubeconfig: "{{ lookup('ansible.builtin.env', 'KUBECONFIG') or lookup('ansible.builtin.env', 'HOME') ~ '/.kube/config' }}"
+solr_kubeconfig: /etc/rancher/rke2/rke2.yaml
+solr_kube_context: ""
+solr_helm_version: v3.11.0
+solr_helm_binary: /usr/local/bin/helm
 
 solr_chart_repository: https://solr.apache.org/charts
 solr_chart_version: "0.10.0"

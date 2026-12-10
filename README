@@ -38,13 +38,18 @@ ansible-playbook -i inventory.ini site.yml
 
 INSTALLAZIONE SOLRCLOUD SUL CLUSTER DOWNSTREAM
 
-Eseguire site-solr.yml dalla macchina con Helm 3.8+, kubectl, PyYAML,
-la collection Ansible kubernetes.core e un kubeconfig autorizzato a
-installare operatori e CRD. Il contesto predefinito è iacdevops, come
-cluster_name in group_vars/all.yml. Impostare solr_kube_context se il
-contesto nel kubeconfig ha un nome diverso.
+Dal controller Ansible, usare lo stesso inventario del cluster downstream.
+Il playbook esegue il ruolo con privilegi root sul primo host del gruppo
+new_managers. Sul manager usa kubectl già predisposto dal setup RKE2 e
+legge il contesto dal file /etc/rancher/rke2/rke2.yaml. Sul controller
+serve la collection Ansible kubernetes.core. Il ruolo prepara Helm e
+PyYAML sul manager.
 
-    ansible-playbook site-solr.yml -e solr_ingress_tls_secret=solr-tls
+    ansible-playbook -i inventory.ini site-solr.yml
+
+Con un Secret TLS già predisposto nel namespace solr:
+
+    ansible-playbook -i inventory.ini site-solr.yml -e solr_ingress_tls_secret=solr-tls
 
 Il ruolo installa i chart Apache Solr 0.10.0, Solr Operator con ZooKeeper
 Operator e SolrCloud con tre repliche e PVC da 20Gi per replica.
@@ -58,7 +63,7 @@ certificato valido per quell'hostname. Se solr_ingress_tls_secret è
 vuota, l'Ingress usa il certificato predefinito del controller.
 Solr Operator genera le credenziali iniziali nel namespace solr.
 
-Verifica dopo il deployment:
+Verifica dopo il deployment dal manager downstream:
 
-    kubectl --context iacdevops -n solr get solrcloud,pods,pvc,ingress
+    sudo kubectl --kubeconfig /etc/rancher/rke2/rke2.yaml -n solr get solrcloud,pods,pvc,ingress
     curl -u solr https://solr.app.inail-svil.almaviva.it/solr/admin/info/system
