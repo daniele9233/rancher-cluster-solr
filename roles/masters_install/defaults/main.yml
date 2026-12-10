@@ -1,0 +1,13 @@
+---
+# roles/masters_install/defaults/main.yml
+
+# Script di installazione ufficiale RKE2
+rke2_install_url: "https://get.rke2.io"
+
+# Versione da installare (env INSTALL_RKE2_VERSION dello script).
+# doc: https://docs.rke2.io/install/configuration
+# Se vuota, lo script scarica l'ultima release del canale 'stable'.
+rke2_version: ""
+
+# Tipo di nodo installato dallo script (server = control-plane + etcd)
+rke2_install_type: "server"

@@ -1,0 +1,26 @@
+---
+# roles/masters_helm_rancher_install/defaults/main.yml
+
+rancher_namespace: "cattle-system"
+rancher_helm_repo_name: "rancher-stable"
+rancher_helm_repo_url: "https://releases.rancher.com/server-charts/stable"
+
+rancher_replicas: 3
+rancher_ingress_tls_source: "secret"
+rancher_private_ca: true
+rancher_ingress_class_name: "traefik"
+rancher_include_default_extra_annotations: false
+rancher_helm_extra_sets: []
+
+# Nomi dei secret previsti dalla doc ufficiale "Adding TLS Secrets"
+rancher_tls_secret_name: "tls-rancher-ingress"
+rancher_ca_secret_name: "tls-ca"
+
+remote_cert_path: "/root"
+fullchain_pem_file: "fullchain.pem"
+privkey_pem_file: "privkey.pem"
+cacerts_pem_file: "cacerts.pem"
+
+rancher_wait_timeout: "600s"
+traefik_ready_retries: 60
+traefik_ready_delay: 10

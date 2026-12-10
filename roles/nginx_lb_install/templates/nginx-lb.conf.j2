@@ -1,0 +1,52 @@
+# {{ ansible_managed }}
+# Load balancer Layer 4 per il cluster RKE2 HA che ospita Rancher.
+#
+# Riferimenti ufficiali:
+#   https://docs.rke2.io/install/ha
+#     "the rke2 server process listens on port 9345 for new nodes to register.
+#      The Kubernetes API is served on port 6443, as normal.
+#      Configure your load balancer accordingly."
+#   https://ranchermanager.docs.rancher.com/getting-started/installation-and-upgrade/installation-references/helm-chart-options
+#     "We recommend configuring your load balancer as a Layer 4 balancer,
+#      forwarding plain 80/tcp and 443/tcp to the Rancher Management cluster nodes."
+#
+# Il TLS NON viene terminato qui: passa in chiaro a Traefik sui master, che
+# presenta il certificato dal secret tls-rancher-ingress.
+
+user {{ nginx_lb_user }};
+worker_processes {{ nginx_lb_worker_processes }};
+worker_rlimit_nofile {{ nginx_lb_worker_rlimit_nofile }};
+error_log /var/log/nginx/error.log warn;
+pid /run/nginx.pid;
+
+# Necessario per il modulo stream (pacchetto libnginx-mod-stream su Ubuntu).
+include /etc/nginx/modules-enabled/*.conf;
+
+events {
+    worker_connections {{ nginx_lb_worker_connections }};
+    use epoll;
+    multi_accept on;
+}
+
+stream {
+    log_format basic '$remote_addr [$time_local] $protocol $status '
+                     '$bytes_sent $bytes_received $session_time "$upstream_addr"';
+    access_log /var/log/nginx/stream-access.log basic buffer=32k;
+
+{% for p in nginx_lb_stream_ports %}
+    upstream {{ p.name }} {
+        least_conn;
+{% for host in groups['masters'] %}
+        server {{ hostvars[host]['ansible_host'] }}:{{ p.backend }} max_fails={{ nginx_lb_max_fails }} fail_timeout={{ nginx_lb_fail_timeout }};
+{% endfor %}
+    }
+
+    server {
+        listen {{ p.listen }};
+        proxy_pass {{ p.name }};
+        proxy_timeout {{ nginx_lb_proxy_timeout }};
+        proxy_connect_timeout {{ nginx_lb_proxy_connect_timeout }};
+    }
+
+{% endfor %}
+}

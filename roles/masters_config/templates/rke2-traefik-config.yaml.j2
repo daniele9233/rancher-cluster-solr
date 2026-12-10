@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml
+#
+# HelmChartConfig per personalizzare i valori del chart rke2-traefik.
+# doc: https://docs.rke2.io/networking/networking_services
+#      https://docs.rke2.io/add-ons/helm
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+{{ rke2_traefik_values | trim | indent(4, true) }}

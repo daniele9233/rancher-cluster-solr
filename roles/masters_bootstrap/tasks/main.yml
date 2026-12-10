@@ -1,0 +1,195 @@
+---
+# roles/masters_bootstrap/tasks/main.yml
+#
+# Avvio SEQUENZIALE dei 3 server RKE2 (il play deve usare serial: 1).
+#
+#   1. masters[0]  -> bootstrap del cluster etcd, poi si aspetta l'API
+#   2. masters[1]  -> join sulla porta 9345 dell'indirizzo di registrazione
+#   3. masters[2]  -> join
+#
+# doc: https://docs.rke2.io/install/ha
+#      "Additional server nodes are launched much like the first, except that
+#       you must specify the `server` and `token` parameters"
+
+- name: Identifica il primo server (bootstrap etcd)
+  set_fact:
+    rke2_is_first_server: "{{ inventory_hostname == groups['masters'][0] }}"
+
+# --------------------------------------------------------------------------
+# I nodi di join devono trovare il supervisor gia' in ascolto
+# --------------------------------------------------------------------------
+- name: "Attendi che la porta {{ rke2_supervisor_port }} sia aperta su {{ rke2_registration_address }}"
+  wait_for:
+    host: "{{ rke2_registration_address }}"
+    port: "{{ rke2_supervisor_port }}"
+    timeout: "{{ rke2_api_ready_timeout }}"
+    state: started
+  when: not rke2_is_first_server
+
+# Il wait_for qui sopra da' solo una connessione TCP: se davanti ai master c'e'
+# un load balancer, nginx accetta sulla 9345 ANCHE con tutti i backend morti,
+# quindi passerebbe senza che ci sia un supervisor vivo dietro. Il nodo poi
+# resterebbe bloccato all'avvio per tutto rke2_start_timeout senza spiegazioni.
+# Questa probe completa un handshake TLS: un proxy L4 senza backend vivi non
+# puo' completarlo. Qualsiasi risposta HTTP (anche 404) prova che il supervisor
+# risponde davvero.
+- name: "Verifica che dietro {{ rke2_registration_address }}:{{ rke2_supervisor_port }} risponda un supervisor vivo"
+  uri:
+    url: "https://{{ rke2_registration_address }}:{{ rke2_supervisor_port }}/cacerts"
+    method: GET
+    validate_certs: no
+    status_code: [200, 401, 403, 404]
+    timeout: 15
+  register: rke2_supervisor_probe
+  until: rke2_supervisor_probe.status | default(0) > 0
+  retries: 30
+  delay: 10
+  when: not rke2_is_first_server
+  failed_when: false
+
+- name: "Nessun supervisor raggiungibile: interrompi subito invece di bloccarti"
+  fail:
+    msg: |
+      La porta {{ rke2_supervisor_port }} su {{ rke2_registration_address }} accetta
+      connessioni, ma dietro non risponde nessun supervisor RKE2.
+
+      Tipico quando rke2_registration_address punta a un load balancer che non
+      raggiunge i master. Verifica DAL nodo load balancer:
+        nc -z -v <ip-master> {{ rke2_supervisor_port }}
+        nc -z -v <ip-master> {{ rke2_apiserver_port }}
+
+      In alternativa punta rke2_registration_address direttamente all'IP del
+      primo master, percorso che non attraversa il LB.
+  when:
+    - not rke2_is_first_server
+    - rke2_supervisor_probe.status | default(0) <= 0
+
+# --------------------------------------------------------------------------
+# Avvio del servizio
+# --------------------------------------------------------------------------
+- name: Avvio e attesa di rke2-server
+  block:
+
+    - name: Start RKE2 server service
+      systemd:
+        name: rke2-server
+        state: started
+        enabled: yes
+      async: "{{ rke2_start_timeout }}"
+      poll: 10
+      register: rke2_start_result
+
+    - name: "Attendi la porta del supervisor ({{ rke2_supervisor_port }}) in locale"
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ rke2_supervisor_port }}"
+        timeout: "{{ rke2_api_ready_timeout }}"
+        state: started
+
+    - name: "Attendi la porta del kube-apiserver ({{ rke2_apiserver_port }}) in locale"
+      wait_for:
+        host: 127.0.0.1
+        port: "{{ rke2_apiserver_port }}"
+        timeout: "{{ rke2_api_ready_timeout }}"
+        state: started
+
+  rescue:
+
+    - name: Log di rke2-server
+      command: journalctl -u rke2-server -n 80 --no-pager
+      register: rke2_journal
+      changed_when: false
+      failed_when: false
+
+    - name: Motivo del fallimento
+      debug:
+        var: rke2_journal.stdout_lines
+
+    - name: Interrompi
+      fail:
+        msg: |
+          rke2-server su {{ inventory_hostname }} non e' arrivato in servizio.
+          {% if not rke2_is_first_server %}
+          Nodo di join: registrazione su {{ rke2_registration_address }}:{{ rke2_supervisor_port }}.
+          Nel log qui sopra cerca righe su 'failed to validate token', 'connection
+          refused' o 'certificate': indicano rispettivamente token errato, percorso
+          di rete verso il supervisor non funzionante, o tls-san incompleto.
+          {% else %}
+          Primo server (bootstrap etcd): il problema e' locale al nodo, non di rete.
+          {% endif %}
+
+# --------------------------------------------------------------------------
+# Token generato da RKE2 sul primo server.
+# Viene pubblicato come fact e letto dai server 2 e 3 (play con serial: 1),
+# cosi' nessun segreto deve essere scritto a mano in group_vars.
+# --------------------------------------------------------------------------
+- name: Attendi che RKE2 abbia scritto il node-token
+  wait_for:
+    path: "{{ rke2_node_token_file }}"
+    timeout: "{{ rke2_node_token_timeout }}"
+  when: rke2_is_first_server
+
+- name: Leggi il token generato da RKE2
+  slurp:
+    src: "{{ rke2_node_token_file }}"
+  register: rke2_node_token_raw
+  when: rke2_is_first_server
+  no_log: true
+
+- name: Pubblica il token per i server di join
+  set_fact:
+    rke2_generated_token: "{{ rke2_node_token_raw.content | b64decode | trim }}"
+  when: rke2_is_first_server
+  no_log: true
+
+- name: Token di join acquisito
+  debug:
+    msg: >-
+      Token letto da {{ rke2_node_token_file }} ({{ rke2_generated_token | length }}
+      caratteri). I server {{ groups['masters'][1:] | join(', ') }} lo useranno
+      per registrarsi.
+  when: rke2_is_first_server
+
+- name: Verifica che rke2-server sia attivo
+  systemd:
+    name: rke2-server
+  register: rke2_service_state
+
+- name: Stato del servizio rke2-server
+  debug:
+    msg: "rke2-server su {{ inventory_hostname }}: {{ rke2_service_state.status.ActiveState }}"
+
+# --------------------------------------------------------------------------
+# Attesa nodo Ready
+# --------------------------------------------------------------------------
+- name: Attendi che il nodo risulti Ready
+  shell: |
+    {{ rke2_bin_dir }}/kubectl --kubeconfig {{ rke2_kubeconfig }} \
+      get node {{ inventory_hostname }} \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: rke2_node_ready
+  until: rke2_node_ready.rc == 0 and rke2_node_ready.stdout == "True"
+  retries: "{{ rke2_node_ready_retries }}"
+  delay: "{{ rke2_node_ready_delay }}"
+  changed_when: false
+  ignore_errors: yes
+
+- name: Avviso se il nodo non risulta Ready per nome inventory
+  debug:
+    msg: >-
+      Il nodo '{{ inventory_hostname }}' non risulta Ready interrogandolo per nome.
+      Se l'hostname reale del server e' diverso dal nome in inventory questo e'
+      atteso: il controllo complessivo viene fatto al termine del play.
+  when: rke2_node_ready is failed or rke2_node_ready.stdout != "True"
+
+# --------------------------------------------------------------------------
+# Stato complessivo del cluster
+# --------------------------------------------------------------------------
+- name: Elenco nodi del cluster locale
+  shell: "{{ rke2_bin_dir }}/kubectl --kubeconfig {{ rke2_kubeconfig }} get nodes -o wide"
+  register: rke2_nodes_list
+  changed_when: false
+
+- name: Nodi del cluster
+  debug:
+    var: rke2_nodes_list.stdout_lines

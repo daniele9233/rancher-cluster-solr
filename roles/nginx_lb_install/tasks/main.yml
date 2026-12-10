@@ -1,0 +1,66 @@
+---
+# roles/nginx_lb_install/tasks/main.yml
+#
+# Nginx come "fixed registration address" L4 davanti ai 3 master RKE2.
+# Bilancia 80, 443 (Traefik) e 6443, 9345 (RKE2).
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+
+- name: Install Nginx e modulo stream
+  apt:
+    name: "{{ nginx_lb_packages }}"
+    state: present
+
+- name: Backup della nginx.conf originale
+  copy:
+    src: /etc/nginx/nginx.conf
+    dest: /etc/nginx/nginx.conf.orig
+    remote_src: yes
+    force: no
+  ignore_errors: yes
+
+- name: Deploy configurazione load balancer L4
+  template:
+    src: nginx-lb.conf.j2
+    dest: /etc/nginx/nginx.conf
+    owner: root
+    group: root
+    mode: '0644'
+    backup: yes
+    validate: 'nginx -t -c %s'
+  notify: restart nginx lb
+
+- name: Enable e start Nginx
+  systemd:
+    name: nginx
+    enabled: yes
+    state: started
+
+- name: Applica subito la configurazione
+  meta: flush_handlers
+
+- name: Verifica che le porte del LB siano in ascolto
+  wait_for:
+    host: 127.0.0.1
+    port: "{{ item.listen }}"
+    timeout: 30
+    state: started
+  loop: "{{ nginx_lb_stream_ports }}"
+  loop_control:
+    label: "{{ item.listen }} ({{ item.name }})"
+
+- name: Riepilogo load balancer
+  debug:
+    msg: |
+      === NGINX LOAD BALANCER L4 ===
+      Backend (masters):
+      {% for host in groups['masters'] %}
+        - {{ host }} -> {{ hostvars[host]['ansible_host'] }}
+      {% endfor %}
+      Porte bilanciate:
+      {% for p in nginx_lb_stream_ports %}
+        - {{ p.listen }} -> {{ p.backend }} ({{ p.name }})
+      {% endfor %}

@@ -1,0 +1,214 @@
+---
+# roles/masters_helm_rancher_install/tasks/rancher_install.yml
+#
+# Stessa identica sequenza del single node
+# (roles/master1_helm_cert_manager_install/tasks/master1_helm_cert_manager_install.yml),
+# con in piu' le opzioni chart necessarie per Traefik e per l'HA.
+#
+# Riferimenti ufficiali:
+#   https://ranchermanager.docs.rancher.com/getting-started/installation-and-upgrade/installation-references/helm-chart-options
+#   https://ranchermanager.docs.rancher.com/getting-started/installation-and-upgrade/resources/add-tls-secrets
+#
+# NOTA cert-manager: con ingress.tls.source=secret NON serve.
+#   "Certificates from Files | ingress.tls.source=secret | Requires cert-manager: no"
+
+- name: Add Rancher Helm repository
+  command: "helm repo add {{ rancher_helm_repo_name }} {{ rancher_helm_repo_url }}"
+  register: helm_repo_add
+  changed_when: "'has been added' in helm_repo_add.stdout"
+  failed_when:
+    - helm_repo_add.rc != 0
+    - "'already exists' not in helm_repo_add.stderr"
+
+- name: Update Helm repositories
+  command: helm repo update
+  changed_when: false
+
+- name: Create cattle-system namespace
+  command: "kubectl create namespace {{ rancher_namespace }}"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: ns_create
+  changed_when: ns_create.rc == 0
+  failed_when:
+    - ns_create.rc != 0
+    - "'AlreadyExists' not in ns_create.stderr"
+
+- name: Set kube permission
+  file:
+    path: /root/.kube/config
+    mode: '0600'
+    owner: root
+    group: root
+
+# --------------------------------------------------------------------------
+# Certificati
+# --------------------------------------------------------------------------
+- name: Copy fullchain.pem to remote host
+  copy:
+    src: "{{ rancher_cert_src_dir }}/{{ fullchain_pem_file }}"
+    dest: "{{ remote_cert_path }}/fullchain.pem"
+    mode: '0644'
+    owner: root
+    group: root
+
+- name: Copy privkey.pem to remote host
+  copy:
+    src: "{{ rancher_cert_src_dir }}/{{ privkey_pem_file }}"
+    dest: "{{ remote_cert_path }}/privkey.pem"
+    mode: '0600'
+    owner: root
+    group: root
+
+- name: Copy cacerts.pem to remote host
+  copy:
+    src: "{{ rancher_cert_src_dir }}/{{ cacerts_pem_file }}"
+    dest: "{{ remote_cert_path }}/cacerts.pem"
+    mode: '0644'
+    owner: root
+    group: root
+
+- name: Create TLS secret for Rancher ingress
+  command: >
+    kubectl -n {{ rancher_namespace }} create secret tls {{ rancher_tls_secret_name }}
+    --cert={{ remote_cert_path }}/fullchain.pem
+    --key={{ remote_cert_path }}/privkey.pem
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: tls_secret
+  changed_when: tls_secret.rc == 0
+  failed_when:
+    - tls_secret.rc != 0
+    - "'AlreadyExists' not in tls_secret.stderr"
+
+- name: Create CA secret for Rancher
+  command: >
+    kubectl -n {{ rancher_namespace }} create secret generic {{ rancher_ca_secret_name }}
+    --from-file={{ remote_cert_path }}/{{ cacerts_pem_file }}
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: ca_secret
+  changed_when: ca_secret.rc == 0
+  failed_when:
+    - ca_secret.rc != 0
+    - "'AlreadyExists' not in ca_secret.stderr"
+
+- name: Verify secrets creation
+  command: "kubectl get secret -n {{ rancher_namespace }}"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: secrets_list
+  changed_when: false
+
+- name: Secret presenti in cattle-system
+  debug:
+    var: secrets_list.stdout_lines
+
+# --------------------------------------------------------------------------
+# Installazione Rancher
+# --------------------------------------------------------------------------
+- name: Verifica se la release Rancher esiste gia'
+  command: "helm -n {{ rancher_namespace }} status rancher"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_release
+  failed_when: false
+  changed_when: false
+
+- name: Install Rancher with Helm (ingress Traefik)
+  command: >
+    helm install rancher {{ rancher_helm_repo_name }}/rancher
+    --namespace {{ rancher_namespace }}
+    --version {{ rancher_version }}
+    --set hostname={{ rancher_domain }}
+    --set bootstrapPassword={{ rancher_password }}
+    --set replicas={{ rancher_replicas }}
+    --set ingress.tls.source={{ rancher_ingress_tls_source }}
+    --set privateCA={{ rancher_private_ca | lower }}
+    --set ingress.ingressClassName={{ rancher_ingress_class_name }}
+    --set ingress.includeDefaultExtraAnnotations={{ rancher_include_default_extra_annotations | lower }}
+    {% for extra in rancher_helm_extra_sets %}--set {{ extra }} {% endfor %}
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_install
+  when: rancher_release.rc != 0
+
+- name: Output installazione Rancher
+  debug:
+    var: rancher_install.stdout_lines
+  when: rancher_install.changed
+
+- name: Rancher gia' installato, installazione saltata
+  debug:
+    msg: "La release 'rancher' esiste gia' nel namespace {{ rancher_namespace }}. Per aggiornarla usare 'helm upgrade'."
+  when: rancher_release.rc == 0
+
+- name: Wait for Rancher to be ready
+  command: >
+    kubectl -n {{ rancher_namespace }} wait --for=condition=ready pod
+    -l app=rancher --timeout={{ rancher_wait_timeout }}
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_wait
+  ignore_errors: yes
+  changed_when: false
+
+- name: Check Rancher pod status
+  command: "kubectl -n {{ rancher_namespace }} get pods -l app=rancher -o wide"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_pods
+  changed_when: false
+
+- name: Display Rancher pod status
+  debug:
+    var: rancher_pods.stdout_lines
+
+- name: Check Rancher service status
+  command: "kubectl -n {{ rancher_namespace }} get svc rancher"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_svc
+  changed_when: false
+
+- name: Display Rancher service status
+  debug:
+    var: rancher_svc.stdout_lines
+
+# --------------------------------------------------------------------------
+# Verifica che l'Ingress sia stato agganciato a Traefik
+# --------------------------------------------------------------------------
+- name: Verifica ingressClassName dell'Ingress di Rancher
+  shell: |
+    kubectl -n {{ rancher_namespace }} get ingress rancher \
+      -o jsonpath='{.spec.ingressClassName}'
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_ingress_class
+  changed_when: false
+  ignore_errors: yes
+
+- name: Dettaglio Ingress di Rancher
+  command: "kubectl -n {{ rancher_namespace }} get ingress rancher -o wide"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: rancher_ingress_detail
+  changed_when: false
+  ignore_errors: yes
+
+- name: Riepilogo installazione Rancher
+  debug:
+    msg: |
+      === RANCHER HA - RIEPILOGO ===
+      URL              : https://{{ rancher_domain }}
+      Namespace        : {{ rancher_namespace }}
+      Chart version    : {{ rancher_version }}
+      Replicas         : {{ rancher_replicas }}
+      TLS source       : {{ rancher_ingress_tls_source }} (privateCA={{ rancher_private_ca }})
+      IngressClass attesa : {{ rancher_ingress_class_name }}
+      IngressClass rilevata: {{ rancher_ingress_class.stdout | default('n/d') }}
+      Ingress          : {{ rancher_ingress_detail.stdout | default('n/d') }}
+      {% if rancher_wait is failed %}
+      ATTENZIONE: i pod Rancher non hanno raggiunto lo stato Ready entro {{ rancher_wait_timeout }}.
+      Controllare con: kubectl -n {{ rancher_namespace }} get pods -l app=rancher
+      {% endif %}

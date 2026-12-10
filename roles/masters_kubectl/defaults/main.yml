@@ -1,0 +1,6 @@
+---
+# roles/masters_kubectl/defaults/main.yml
+rke2_bin_dir: "/var/lib/rancher/rke2/bin"
+rke2_kubeconfig: "/etc/rancher/rke2/rke2.yaml"
+helm_version: "v3.11.0"
+helm_download_url: "https://get.helm.sh"

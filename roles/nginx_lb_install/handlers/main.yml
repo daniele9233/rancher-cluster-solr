@@ -1,0 +1,11 @@
+---
+- name: restart nginx lb
+  systemd:
+    name: nginx
+    state: restarted
+    daemon_reload: yes
+
+- name: reload nginx lb
+  systemd:
+    name: nginx
+    state: reloaded

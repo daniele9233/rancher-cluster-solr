@@ -1,0 +1,24 @@
+---
+# roles/masters_create_cluster/defaults/main.yml
+
+ansibleSshHost: "localhost"
+
+cluster_cni: "calico"
+cluster_ingress_controller:
+  - traefik
+cluster_chart_values: {}
+
+rancher_namespace: "cattle-system"
+
+# Breve stabilizzazione dopo l'install di Rancher. L'attesa vera NON e' questa:
+# e' il polling attivo su /healthz qui sotto, che verifica LB -> Traefik -> pod.
+cluster_initial_pause: 30
+
+# Polling dell'API di Rancher.
+# 60 tentativi x 15s = fino a 15 minuti, invece di una pausa cieca e un colpo solo.
+rancher_api_retries: 60
+rancher_api_delay: 15
+rancher_api_request_timeout: 60
+
+cluster_provision_retries: 30
+cluster_provision_delay: 10

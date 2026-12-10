@@ -1,0 +1,45 @@
+---
+# roles/masters_install/tasks/main.yml
+#
+# Installa il binario RKE2 sui 3 master e abilita il servizio, SENZA avviarlo.
+# L'avvio e' gestito dal role masters_bootstrap, che deve essere sequenziale
+# (prima il server di bootstrap, poi i due che fanno join).
+#
+# doc ufficiale (Rancher HA RKE2):
+#   curl -sfL https://get.rke2.io | sh -
+#   systemctl enable rke2-server.service
+#   systemctl start rke2-server.service
+
+- name: Verifica se RKE2 e' gia' installato
+  stat:
+    path: /usr/local/bin/rke2
+  register: rke2_binary
+
+- name: "Install RKE2 sui masters ({{ rke2_version | default('stable', true) }})"
+  shell: |
+    set -o pipefail
+    curl -sfL {{ rke2_install_url }} | INSTALL_RKE2_TYPE={{ rke2_install_type }}{% if rke2_version | length > 0 %} INSTALL_RKE2_VERSION={{ rke2_version }}{% endif %} sh -
+  args:
+    executable: /bin/bash
+  when: not rke2_binary.stat.exists
+  register: rke2_install_result
+
+- name: Mostra output installazione RKE2
+  debug:
+    var: rke2_install_result.stdout_lines
+  when: rke2_install_result.changed
+
+- name: Verifica versione RKE2 installata
+  command: /usr/local/bin/rke2 --version
+  register: rke2_installed_version
+  changed_when: false
+
+- name: Versione RKE2
+  debug:
+    var: rke2_installed_version.stdout_lines
+
+- name: Enable RKE2 server service (senza avviarlo)
+  systemd:
+    name: rke2-server
+    enabled: yes
+    daemon_reload: yes

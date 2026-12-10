@@ -1,0 +1,14 @@
+---
+# roles/masters_helm_rancher_install/tasks/main.yml
+#
+# Installa Rancher sul cluster locale a 3 nodi, esponendolo tramite TRAEFIK.
+#
+# Questo role va eseguito UNA SOLA VOLTA (play su masters[0]): 'helm install'
+# non e' ripetibile sui 3 nodi.
+
+- name: Attendi che il deploy di Traefik sia completato
+  include_tasks: wait_traefik.yml
+  when: "'traefik' in rke2_local_ingress_controller"
+
+- name: Installa Rancher via Helm
+  include_tasks: rancher_install.yml

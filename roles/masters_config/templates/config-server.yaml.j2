@@ -1,0 +1,55 @@
+# {{ ansible_managed }}
+# /etc/rancher/rke2/config.yaml
+#
+# Generato da Ansible - role masters_config
+# Riferimenti ufficiali:
+#   https://docs.rke2.io/install/ha
+#   https://docs.rke2.io/networking/basic_network_options
+#   https://docs.rke2.io/networking/networking_services
+#   https://docs.rke2.io/reference/server_config
+#
+# Ruolo di questo nodo: {{ 'PRIMO SERVER (bootstrap etcd)' if rke2_is_first_server else 'SERVER AGGIUNTIVO (join)' }}
+
+{% if rke2_effective_token | length > 0 %}
+# Segreto usato da tutti i server/agent per registrarsi.
+token: {{ rke2_effective_token }}
+{% else %}
+# Nessun token pre-condiviso impostato: RKE2 ne genera uno al primo avvio e lo
+# scrive in /var/lib/rancher/rke2/server/node-token. I server 2 e 3 lo leggono
+# da li' automaticamente (doc: https://docs.rke2.io/install/ha).
+{% endif %}
+{% if not rke2_is_first_server %}
+
+# Indirizzo di registrazione fisso, porta supervisor.
+# doc HA punto 3: "you must specify the `server` and `token` parameters"
+server: https://{{ rke2_registration_address }}:{{ rke2_supervisor_port }}
+{% endif %}
+
+# Subject Alternative Names aggiunti al certificato TLS del server.
+tls-san:
+{% for san in rke2_tls_san %}
+  - {{ san }}
+{% endfor %}
+
+# CNI primario. Deve essere IDENTICO su tutti i server e non e' modificabile
+# a cluster avviato.
+cni: {{ rke2_local_cni }}
+
+# Ingress controller. Il primo valore diventa la IngressClass di default.
+ingress-controller:
+{% for ic in rke2_local_ingress_controller %}
+  - {{ ic }}
+{% endfor %}
+{% if rke2_server_node_taints | length > 0 %}
+
+# Taint dei server node (doc HA 2a).
+node-taint:
+{% for taint in rke2_server_node_taints %}
+  - "{{ taint }}"
+{% endfor %}
+{% endif %}
+{% if rke2_extra_server_config | trim | length > 0 %}
+
+# Configurazione aggiuntiva (variabile rke2_extra_server_config)
+{{ rke2_extra_server_config | trim }}
+{% endif %}

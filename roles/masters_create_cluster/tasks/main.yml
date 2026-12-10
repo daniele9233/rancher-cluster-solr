@@ -1,0 +1,474 @@
+---
+# roles/masters_create_cluster/tasks/main.yml
+#
+# Creazione del cluster downstream RKE2 via API Rancher e join dei nodi.
+# Stessa identica logica di roles/master1_create_cluster, con in piu':
+#   - machineGlobalConfig.cni                -> calico (o canal)
+#   - machineGlobalConfig.ingress-controller -> traefik
+#   - rkeConfig.chartValues                  -> rke2-calico: {}
+#
+# Doc Rancher (machineGlobalConfig):
+#   "Specify RKE2 configurations. Any configuration change made here will apply
+#    to every node. The configuration options available in the standalone
+#    version of RKE2 can be applied here."
+#   https://ranchermanager.docs.rancher.com/reference-guides/cluster-configuration/rancher-server-configuration/rke2-cluster-configuration
+
+- name: "Verifica che il CNI downstream sia valido"
+  assert:
+    that:
+      - cluster_cni in ['canal', 'calico', 'cilium', 'flannel', 'none']
+    fail_msg: >-
+      cluster_cni ammette solo: canal, calico, cilium, flannel, none.
+      Valore ricevuto: {{ cluster_cni }}
+
+- name: "Verifica che l'ingress controller downstream sia valido"
+  assert:
+    that:
+      - cluster_ingress_controller | length > 0
+      - cluster_ingress_controller | difference(['traefik', 'ingress-nginx', 'none']) | length == 0
+    fail_msg: >-
+      cluster_ingress_controller ammette solo: traefik, ingress-nginx, none.
+      Valore ricevuto: {{ cluster_ingress_controller }}
+
+# ==========================================================================
+# ATTESA ATTIVA che Rancher sia realmente servibile.
+#
+# Non basta che i pod siano Ready: la readiness probe e' kubelet -> pod sullo
+# stesso nodo, quindi passa anche se il percorso esterno non funziona.
+# Qui verifichiamo l'intera catena LB -> Traefik -> service -> pod chiamando
+# /healthz sul dominio pubblico.
+#
+# doc Rancher: "Rancher will respond 200 to health checks on the /healthz
+# endpoint" e "use the Host header (Rancher hostname) combined with /ping or
+# /healthz [...] to get a response from the Rancher Pods, not the Ingress".
+# ==========================================================================
+
+- name: Attesa di stabilizzazione iniziale
+  pause:
+    seconds: "{{ cluster_initial_pause }}"
+  delegate_to: "{{ ansibleSshHost }}"
+  when: cluster_initial_pause | int > 0
+
+- name: Verifica che Rancher sia raggiungibile end-to-end
+  block:
+
+    - name: Attendi che il deployment rancher abbia repliche pronte
+      shell: |
+        kubectl -n {{ rancher_namespace }} get deployment rancher \
+          -o jsonpath='{.status.readyReplicas}'
+      environment:
+        KUBECONFIG: /root/.kube/config
+      register: rancher_ready_replicas
+      until: rancher_ready_replicas.rc == 0 and (rancher_ready_replicas.stdout | default('0', true) | int) > 0
+      retries: "{{ rancher_api_retries }}"
+      delay: "{{ rancher_api_delay }}"
+      changed_when: false
+
+    - name: "Attendi che Rancher risponda su https://{{ rancher_domain }}/healthz"
+      delegate_to: "{{ ansibleSshHost }}"
+      uri:
+        url: "https://{{ rancher_domain }}/healthz"
+        method: GET
+        validate_certs: no
+        timeout: "{{ rancher_api_request_timeout }}"
+        status_code: [200]
+      register: rancher_healthz
+      until: rancher_healthz.status | default(0) == 200
+      retries: "{{ rancher_api_retries }}"
+      delay: "{{ rancher_api_delay }}"
+      changed_when: false
+
+    - name: Rancher raggiungibile
+      debug:
+        msg: >-
+          Rancher risponde 200 su /healthz dopo
+          {{ rancher_healthz.attempts | default(1) }} tentativo/i.
+          Repliche pronte: {{ rancher_ready_replicas.stdout | default('?') }}.
+
+  rescue:
+
+    - name: Raccogli diagnostica
+      shell: |
+        echo "===== POD RANCHER ====="
+        kubectl -n {{ rancher_namespace }} get pods -o wide -l app=rancher
+        echo
+        echo "===== SERVICE / ENDPOINTS ====="
+        kubectl -n {{ rancher_namespace }} get svc rancher -o wide
+        kubectl -n {{ rancher_namespace }} get endpoints rancher
+        echo
+        echo "===== TEST IN-CLUSTER (nodo -> ClusterIP -> pod) ====="
+        CIP=$(kubectl -n {{ rancher_namespace }} get svc rancher -o jsonpath='{.spec.clusterIP}')
+        echo "ClusterIP: $CIP"
+        echo -n "HTTP code su http://$CIP/healthz : "
+        curl -sk -o /dev/null -w '%{http_code}\n' --max-time 10 "http://$CIP/healthz" || echo "FALLITO"
+        echo
+        echo "===== INGRESS ====="
+        kubectl -n {{ rancher_namespace }} get ingress rancher -o wide
+        echo
+        echo "===== TRAEFIK ====="
+        kubectl -n kube-system get ds rke2-traefik -o wide
+        kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik -o wide
+        echo
+        echo "===== NODI ====="
+        kubectl get nodes -o wide
+      environment:
+        KUBECONFIG: /root/.kube/config
+      register: rancher_diag
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Stato del cluster al momento del fallimento
+      debug:
+        var: rancher_diag.stdout_lines
+
+    - name: Interrompi con indicazioni sulla causa
+      fail:
+        msg: |
+          Rancher non risponde su https://{{ rancher_domain }}/healthz entro
+          {{ (rancher_api_retries | int) * (rancher_api_delay | int) }} secondi.
+
+          {% if (rancher_ready_replicas.stdout | default('0', true) | int) > 0 %}
+          I pod Rancher SONO pronti ({{ rancher_ready_replicas.stdout }} repliche),
+          quindi il problema e' nel percorso di ingresso, non in Rancher.
+          Nella diagnostica qui sopra guarda "TEST IN-CLUSTER":
+            - se restituisce 200  -> il pod risponde: il problema e' fra
+              LB/Traefik e il pod. Tipico di un 504 di Traefik quando il
+              traffico cross-node non passa (CNI {{ rke2_local_cni | default('?') }}
+              appena installato) oppure quando /etc/hosts del control node punta
+              a un nodo su cui Traefik non e' pronto.
+            - se NON restituisce 200 -> il service non raggiunge i pod:
+              problema di rete interna al cluster (CNI).
+          Verifiche utili:
+            kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik -o wide
+            kubectl -n kube-system logs -l app.kubernetes.io/name=traefik --tail=100
+            getent hosts {{ rancher_domain }}   # sul control node
+          {% else %}
+          I pod Rancher NON sono ancora pronti. Guarda lo stato dei pod nella
+          diagnostica qui sopra e i log:
+            kubectl -n {{ rancher_namespace }} logs -l app=rancher --tail=200
+          Se il cluster e' lento, aumenta rancher_api_retries / rancher_api_delay.
+          {% endif %}
+
+- name: Get Rancher API token
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3-public/localProviders/local?action=login"
+    method: POST
+    body_format: json
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+    body:
+      username: "admin"
+      password: "{{ rancher_password }}"
+    return_content: yes
+    status_code: [200, 201]
+  register: api_token_response
+  until: api_token_response.status | default(0) in [200, 201]
+  retries: "{{ rancher_api_retries }}"
+  delay: "{{ rancher_api_delay }}"
+
+- name: Set Rancher server URL (completa setup iniziale)
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/settings/server-url"
+    method: PUT
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    body:
+      name: server-url
+      value: "https://{{ rancher_domain }}"
+    status_code: 200
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: server_url_result
+  until: server_url_result.status | default(0) == 200
+  retries: "{{ rancher_api_retries }}"
+  delay: "{{ rancher_api_delay }}"
+
+- name: Accept Rancher EULA
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/setting/first-login"
+    method: POST
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    status_code: [200, 204, 409]
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  ignore_errors: yes
+
+- name: Create a new Kubernetes RKE2 custom cluster via Rancher API
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v1/provisioning.cattle.io.clusters"
+    method: POST
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    body:
+      type: "provisioning.cattle.io.cluster"
+      metadata:
+        name: "{{ cluster_name }}"
+        namespace: "fleet-default"
+      spec:
+        kubernetesVersion: "{{ cluster_k8s_version }}"
+        rkeConfig:
+          chartValues: "{{ cluster_chart_values }}"
+          machineGlobalConfig:
+            cni: "{{ cluster_cni }}"
+            ingress-controller: "{{ cluster_ingress_controller }}"
+            disable-kube-proxy: false
+            etcd-expose-metrics: false
+          machineSelectorConfig:
+            - config:
+                protect-kernel-defaults: false
+          registries: {}
+          upgradeStrategy:
+            controlPlaneConcurrency: "1"
+            controlPlaneDrainOptions:
+              enabled: false
+              force: false
+              ignoreDaemonSets: true
+              skipWaitForDeleteTimeout: 0
+              timeout: 120
+            workerConcurrency: "1"
+            workerDrainOptions:
+              enabled: false
+              force: false
+              ignoreDaemonSets: true
+              skipWaitForDeleteTimeout: 0
+              timeout: 120
+          etcd:
+            snapshotScheduleCron: "0 */5 * * *"
+            snapshotRetention: 5
+            disableSnapshots: false
+        defaultPodSecurityPolicyTemplateName: ""
+        defaultPodSecurityAdmissionConfigurationTemplateName: ""
+        defaultClusterRoleForProjectMembers: ""
+        enableNetworkPolicy: false
+        fleetWorkspaceName: "fleet-default"
+    # 409 = cluster gia' esistente: rende il role ripetibile dopo un
+    # fallimento a valle, senza dover cancellare il cluster a mano.
+    status_code: [201, 409]
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: create_cluster_result
+
+- name: Esito della creazione del cluster
+  debug:
+    msg: >-
+      {{ 'Cluster ' + cluster_name + ' creato (HTTP 201).'
+         if create_cluster_result.status == 201
+         else 'Cluster ' + cluster_name + ' gia esistente (HTTP 409): proseguo con il token di registrazione.' }}
+
+- name: Wait for cluster to be provisioned
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v1/provisioning.cattle.io.clusters/fleet-default/{{ cluster_name }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: cluster_status
+  until: cluster_status.json.status is defined and cluster_status.json.status.conditions is defined
+  retries: "{{ cluster_provision_retries }}"
+  delay: "{{ cluster_provision_delay }}"
+  ignore_errors: yes
+
+- name: Get cluster ID from legacy API for registration token
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/clusters?name={{ cluster_name }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: legacy_cluster_info
+  # 'retries' senza 'until' non riprova nulla: la condizione e' obbligatoria.
+  until: >-
+    legacy_cluster_info.status | default(0) == 200
+    and (legacy_cluster_info.json.data | default([]) | length) > 0
+  retries: "{{ rancher_api_retries }}"
+  delay: "{{ rancher_api_delay }}"
+
+- name: Debug cluster info
+  debug:
+    var: legacy_cluster_info.json
+
+- name: Get or create cluster registration token
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/clusterregistrationtokens"
+    method: POST
+    body_format: json
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    body:
+      type: "clusterRegistrationToken"
+      clusterId: "{{ legacy_cluster_info.json.data[0].id }}"
+    status_code: [201, 409]
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: registration_token_result
+  until: registration_token_result.status | default(0) in [201, 409]
+  retries: "{{ rancher_api_retries }}"
+  delay: "{{ rancher_api_delay }}"
+  when: legacy_cluster_info.json.data | length > 0
+  # Rancher crea comunque un default-token: se la POST non passa, la task
+  # successiva lo recupera lo stesso.
+  ignore_errors: yes
+
+- name: Wait for registration token to be ready
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/clusterregistrationtokens?clusterId={{ legacy_cluster_info.json.data[0].id }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: token_list
+  until: token_list.json.data | length > 0 and token_list.json.data[0].nodeCommand is defined and token_list.json.data[0].nodeCommand != ""
+  retries: 20
+  delay: 10
+
+- name: Show cluster status
+  debug:
+    msg: |
+      Cluster pronto per il join dei nodi.
+      Nome              : {{ cluster_name }}
+      ID                : {{ legacy_cluster_info.json.data[0].id }}
+      Namespace         : fleet-default
+      Kubernetes Version: {{ cluster_k8s_version }}
+      CNI               : {{ cluster_cni }}
+      Ingress Controller: {{ cluster_ingress_controller | join(', ') }}
+
+- name: Debug registration token
+  debug:
+    var: token_list.json.data[0]
+
+- name: Extract registration details
+  set_fact:
+    rancher_host: "{{ rancher_domain | regex_replace('^https?://', '') }}"
+    node_command: "{{ token_list.json.data[0].nodeCommand }}"
+
+- name: Extract token from nodeCommand
+  set_fact:
+    cluster_token: "{{ node_command | regex_search('--token ([A-Za-z0-9:]+)', '\\1') | first }}"
+
+- name: Debug extracted values
+  debug:
+    msg: |
+      Rancher Host : {{ rancher_host }}
+      Cluster Token: {{ cluster_token }}
+      Node Command : {{ node_command }}
+
+- name: Install system-agent and join nodes as managers
+  shell: |
+    # Download and install system-agent for manager nodes
+    curl --insecure -fL https://{{ rancher_host }}/system-agent-install.sh | sh -s - \
+      --server https://{{ rancher_host }} \
+      --label 'cattle.io/os=linux' \
+      --token {{ cluster_token }} \
+      --etcd --controlplane
+  args:
+    executable: /bin/bash
+  async: 600
+  poll: 0
+  register: join_managers_async
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['new_managers'] | default([]) }}"
+
+- name: Install system-agent and join nodes as workers
+  shell: |
+    # Download and install system-agent for worker nodes
+    curl --insecure -fL https://{{ rancher_host }}/system-agent-install.sh | sh -s - \
+      --server https://{{ rancher_host }} \
+      --label 'cattle.io/os=linux' \
+      --token {{ cluster_token }} \
+      --worker
+  args:
+    executable: /bin/bash
+  async: 600
+  poll: 0
+  register: join_workers_async
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['workers'] | default([]) }}"
+
+- name: Wait for manager nodes join to complete
+  async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: join_managers_status
+  until: join_managers_status.finished
+  retries: 60
+  delay: 10
+  delegate_to: "{{ item.item }}"
+  loop: "{{ join_managers_async.results }}"
+  ignore_errors: yes
+
+- name: Wait for worker nodes join to complete
+  async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: join_workers_status
+  until: join_workers_status.finished
+  retries: 120
+  delay: 20
+  delegate_to: "{{ item.item }}"
+  loop: "{{ join_workers_async.results }}"
+  ignore_errors: yes
+
+- name: Show manager nodes join results
+  debug:
+    msg: |
+      Manager Node: {{ item.item }}
+      Status: {{ 'Success' if item.rc == 0 else 'Failed' }}
+      Output: {{ item.stdout if item.stdout is defined else 'No output' }}
+      Error: {{ item.stderr if item.stderr is defined else 'No error' }}
+  loop: "{{ join_managers_status.results }}"
+
+- name: Show worker nodes join results
+  debug:
+    msg: |
+      Worker Node: {{ item.item }}
+      Status: {{ 'Success' if item.rc == 0 else 'Failed' }}
+      Output: {{ item.stdout if item.stdout is defined else 'No output' }}
+      Error: {{ item.stderr if item.stderr is defined else 'No error' }}
+  loop: "{{ join_workers_status.results }}"
+
+- name: Verify nodes are registered in Rancher
+  delegate_to: "{{ ansibleSshHost }}"
+  uri:
+    url: "https://{{ rancher_domain }}/v3/nodes?clusterId={{ legacy_cluster_info.json.data[0].id }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ api_token_response.json.token }}"
+      Content-Type: "application/json"
+    validate_certs: no
+    timeout: "{{ rancher_api_request_timeout }}"
+  register: cluster_nodes
+  until: cluster_nodes.status | default(0) == 200
+  retries: "{{ rancher_api_retries }}"
+  delay: "{{ rancher_api_delay }}"
+  ignore_errors: yes
+
+- name: Show registered nodes
+  debug:
+    msg: |
+      Nodes registered in cluster:
+      {% for node in cluster_nodes.json.data %}
+      - Name: {{ node.nodeName if node.nodeName is defined else 'Unknown' }}
+        IP: {{ node.ipAddress if node.ipAddress is defined else 'Unknown' }}
+        Roles: {{ node.controlPlane | ternary('controlplane', '') }}{{ node.etcd | ternary(' etcd', '') }}{{ node.worker | ternary(' worker', '') }}
+        State: {{ node.state if node.state is defined else 'Unknown' }}
+      {% endfor %}

@@ -1,0 +1,25 @@
+---
+# roles/masters_bootstrap/defaults/main.yml
+
+rke2_supervisor_port: 9345
+rke2_apiserver_port: 6443
+
+rke2_bin_dir: "/var/lib/rancher/rke2/bin"
+rke2_kubeconfig: "/etc/rancher/rke2/rke2.yaml"
+
+# File in cui RKE2 scrive il token generato automaticamente.
+# doc: https://docs.rke2.io/install/ha
+#   "A token that can be used to register other server or agent nodes will be
+#    created at /var/lib/rancher/rke2/server/node-token"
+rke2_node_token_file: "/var/lib/rancher/rke2/server/node-token"
+rke2_node_token_timeout: 300
+
+# Timeout avvio del servizio rke2-server (il primo start scarica le immagini)
+rke2_start_timeout: 900
+
+# Timeout attesa API server raggiungibile
+rke2_api_ready_timeout: 600
+
+# Timeout attesa nodo in stato Ready (dipende dal deploy del CNI)
+rke2_node_ready_retries: 60
+rke2_node_ready_delay: 10

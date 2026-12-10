@@ -1,0 +1,173 @@
+---
+# ============================================================================
+#  RANCHER HA - 3 NODI  (Traefik + Calico)
+# ============================================================================
+#  Esecuzione:
+#     ansible-playbook -i inventory-ha.ini site-ha.yml
+#
+#  Struttura identica al single node (site.yml), adattata all'HA:
+#    - i 3 master vengono avviati in sequenza (etcd ha bisogno del quorum)
+#    - Rancher viene installato UNA SOLA VOLTA, dal primo master
+#    - l'ingress e' Traefik (opzione nativa RKE2 'ingress-controller: traefik')
+#    - il CNI e' Calico, commutabile su canal via variabile
+# ============================================================================
+
+
+# PRIMO PLAY: Setup disco dedicato per Rancher su tutti i server
+- name: "[1] Setup disco dedicato"
+  # all:!local -> esclude il control node Ansible dal partizionamento dischi
+  hosts: all:!local
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: create_disk
+
+
+# SECONDO PLAY: Aggiorna /etc/hosts su tutti i server (punta al VIP/LB)
+- name: "[2] Aggiorna /etc/hosts"
+  hosts: all,local
+  become: yes
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_update_hosts_file
+
+
+# TERZO PLAY: Load balancer L4 (fixed registration address)
+# Va prima dell'avvio di RKE2: i server 2 e 3 si registrano attraverso di lui.
+- name: "[3] Nginx load balancer L4 (80/443/6443/9345)"
+  hosts: nginx_servers
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: nginx_lb_install
+
+
+# QUARTO PLAY: installazione del binario RKE2 sui 3 master (servizio NON avviato)
+- name: "[4] Installazione RKE2 sui 3 master"
+  hosts: masters
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_install
+
+
+# QUINTO PLAY: config.yaml + avvio SEQUENZIALE dei 3 server RKE2
+#
+# serial: 1 -> ogni master completa config + bootstrap prima che parta il
+# successivo. E' questo che rende automatico il token:
+#
+#   masters[0] : config.yaml senza 'token:' -> RKE2 lo genera al primo avvio
+#                -> masters_bootstrap lo legge da node-token e lo pubblica
+#   masters[1] : config.yaml CON il token letto da masters[0] -> join
+#   masters[2] : idem
+#
+# config.yaml viene comunque scritto prima dello start del rispettivo nodo,
+# come richiede la doc ufficiale.
+- name: "[5] Configurazione e bootstrap sequenziale del cluster RKE2 HA"
+  hosts: masters
+  become: yes
+  gather_facts: no
+  serial: 1
+  order: inventory
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_config
+    - role: masters_bootstrap
+
+
+# SESTO PLAY: kubectl + helm su tutti e 3 i master
+- name: "[6] Setup kubectl e Helm sui master"
+  hosts: masters
+  become: yes
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_kubectl
+
+
+# SETTIMO PLAY: installazione Rancher (una sola volta, dal primo master)
+- name: "[7] Installazione Rancher su Traefik"
+  hosts: "{{ groups['masters'][0] }}"
+  become: yes
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_helm_rancher_install
+
+
+# OTTAVO PLAY: creazione cluster downstream + join dei nodi (una sola volta)
+- name: "[8] Creazione cluster downstream (Traefik + Calico)"
+  hosts: "{{ groups['masters'][0] }}"
+  become: yes
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_create_cluster
+
+
+# PAUSA prima del setup sui manager downstream
+- name: "[9] Pausa dopo creazione cluster"
+  hosts: localhost
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  tasks:
+    - name: Attendi 180 secondi prima del setup kubectl sui downstream
+      pause:
+        seconds: 180
+        prompt: "Attendendo 180 secondi dopo la creazione del cluster..."
+
+
+# DECIMO PLAY: kubectl + fix DNS cattle-cluster-agent sui manager downstream
+- name: "[10] Setup kubectl e fix DNS sui manager downstream"
+  hosts: new_managers
+  become: yes
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  roles:
+    - role: masters_kubectl_setup
+
+
+# UNDICESIMO PLAY: riepilogo
+- name: "[11] Riepilogo installazione"
+  hosts: localhost
+  gather_facts: no
+  vars_files:
+    - group_vars/all-ha.yml
+  tasks:
+    - name: Riepilogo
+      debug:
+        msg: |
+          =========================================================
+           RANCHER HA - INSTALLAZIONE COMPLETATA
+          =========================================================
+           URL Rancher        : https://{{ rancher_domain }}
+           VIP / LB           : {{ rancher_lb_ip }}
+           Registration addr  : https://{{ rke2_registration_address }}:9345
+
+           Cluster LOCALE (Rancher)
+             Master           : {{ groups['masters'] | join(', ') }}
+             RKE2             : {{ rke2_version }}
+             CNI              : {{ rke2_local_cni }}
+             Ingress          : {{ rke2_local_ingress_controller | join(', ') }}
+
+           Cluster DOWNSTREAM ({{ cluster_name }})
+             Kubernetes       : {{ cluster_k8s_version }}
+             CNI              : {{ cluster_cni }}
+             Ingress          : {{ cluster_ingress_controller | join(', ') }}
+             Manager          : {{ groups['new_managers'] | default([]) | join(', ') }}
+             Worker           : {{ groups['workers'] | default([]) | join(', ') }}
+          =========================================================

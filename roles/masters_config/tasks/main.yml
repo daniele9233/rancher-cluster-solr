@@ -1,0 +1,133 @@
+---
+# roles/masters_config/tasks/main.yml
+#
+# Scrive /etc/rancher/rke2/config.yaml sui 3 master PRIMA dell'avvio del
+# servizio, come da doc ufficiale Rancher "Setting up a High-availability RKE2
+# Kubernetes Cluster for Rancher":
+#   mkdir -p /etc/rancher/rke2/  ->  crea config.yaml  ->  curl | sh  ->  start
+
+- name: Identifica il primo server (bootstrap etcd)
+  set_fact:
+    rke2_is_first_server: "{{ inventory_hostname == groups['masters'][0] }}"
+
+# --------------------------------------------------------------------------
+# Token di registrazione - risolto AUTOMATICAMENTE, niente segreti a mano.
+#
+#   rke2_token valorizzato  -> usato come segreto pre-condiviso (opzione doc)
+#   rke2_token vuoto        -> il primo server parte senza 'token:', RKE2 ne
+#                              genera uno in /var/lib/rancher/rke2/server/node-token;
+#                              masters_bootstrap lo legge e lo espone come
+#                              rke2_generated_token per i server 2 e 3.
+#
+# Funziona perche' il play [5] gira con serial: 1: quando tocca a masters[1],
+# masters[0] ha gia' completato il bootstrap e pubblicato il fact.
+# --------------------------------------------------------------------------
+- name: Risolvi il token di registrazione
+  set_fact:
+    rke2_effective_token: >-
+      {{ rke2_token if (rke2_token | default('') | trim | length > 0)
+         else (hostvars[groups['masters'][0]]['rke2_generated_token'] | default('')) }}
+  no_log: true
+
+- name: Origine del token
+  debug:
+    msg: >-
+      {{ 'pre-condiviso da rke2_token' if (rke2_token | default('') | trim | length > 0)
+         else ('generato da RKE2 sul primo server' if rke2_effective_token | trim | length > 0
+               else 'sara generato da RKE2 al primo avvio') }}
+
+- name: "Verifica che i server di join abbiano un token"
+  assert:
+    that:
+      - rke2_effective_token | trim | length > 0
+    fail_msg: >-
+      Nessun token disponibile per il join di {{ inventory_hostname }}.
+      Il primo server ({{ groups['masters'][0] }}) deve essere avviato prima:
+      il play [5] usa serial: 1 esattamente per questo. Se stai rieseguendo il
+      playbook limitandolo a questo nodo (--limit), rilancia sull'intero gruppo
+      masters oppure valorizza rke2_token.
+    success_msg: "Token di join disponibile."
+  when: not rke2_is_first_server
+
+- name: Mostra il ruolo assegnato al nodo
+  debug:
+    msg: |
+      Nodo            : {{ inventory_hostname }} ({{ ansible_host }})
+      Ruolo RKE2      : {{ 'PRIMO SERVER (bootstrap)' if rke2_is_first_server else 'SERVER AGGIUNTIVO (join)' }}
+      Registration    : https://{{ rke2_registration_address }}:{{ rke2_supervisor_port }}
+      CNI             : {{ rke2_local_cni }}
+      Ingress         : {{ rke2_local_ingress_controller | join(', ') }}
+      TLS SAN         : {{ rke2_tls_san | join(', ') }}
+
+- name: "Verifica che l'ingress controller richiesto sia valido"
+  assert:
+    that:
+      - rke2_local_ingress_controller | length > 0
+      - rke2_local_ingress_controller | difference(['traefik', 'ingress-nginx', 'none']) | length == 0
+    fail_msg: >-
+      rke2_local_ingress_controller ammette solo: traefik, ingress-nginx, none
+      (doc https://docs.rke2.io/reference/server_config).
+      Valore ricevuto: {{ rke2_local_ingress_controller }}
+
+- name: "Verifica che il CNI richiesto sia valido"
+  assert:
+    that:
+      - rke2_local_cni in ['canal', 'calico', 'cilium', 'flannel', 'none']
+    fail_msg: >-
+      rke2_local_cni ammette solo: canal, calico, cilium, flannel, none
+      (doc https://docs.rke2.io/networking/basic_network_options).
+      Valore ricevuto: {{ rke2_local_cni }}
+
+- name: Crea la directory di configurazione RKE2
+  file:
+    path: "{{ rke2_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Crea /etc/rancher/rke2/config.yaml
+  template:
+    src: config-server.yaml.j2
+    dest: "{{ rke2_config_file }}"
+    owner: root
+    group: root
+    mode: '0600'
+    backup: yes
+  # diff disabilitato: ansible.cfg ha [diff] always=True e il diff finirebbe in
+  # ansible.log (che e' tracciato in git) con il token in chiaro.
+  diff: no
+  register: rke2_config_written
+
+- name: Mostra il config.yaml generato (token mascherato)
+  shell: "sed -E 's/^(token:).*/\\1 ***REDACTED***/' {{ rke2_config_file }}"
+  register: rke2_config_dump
+  changed_when: false
+
+- name: Contenuto di config.yaml
+  debug:
+    var: rke2_config_dump.stdout_lines
+
+# --------------------------------------------------------------------------
+# HelmChartConfig opzionale per rke2-traefik.
+# Va messo nella manifests dir PRIMA del primo avvio, come raccomandato dalla
+# doc CNI: "place that config in the manifests directory so the chart is
+# applied correctly on install".
+# --------------------------------------------------------------------------
+- name: Crea la directory dei manifest RKE2
+  file:
+    path: "{{ rke2_manifests_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: rke2_traefik_helmchartconfig_enabled | bool
+
+- name: Deploy HelmChartConfig per rke2-traefik
+  template:
+    src: rke2-traefik-config.yaml.j2
+    dest: "{{ rke2_manifests_dir }}/rke2-traefik-config.yaml"
+    owner: root
+    group: root
+    mode: '0644'
+  when: rke2_traefik_helmchartconfig_enabled | bool

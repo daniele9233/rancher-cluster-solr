@@ -1,0 +1,5 @@
+---
+# roles/masters_update_hosts_file/defaults/main.yml
+rancher_domain: ""
+# In HA rancher_domain deve risolvere al VIP/LB che bilancia la 443 sui 3 master.
+rancher_lb_ip: "{{ hostvars[groups['masters'][0]]['ansible_host'] }}"

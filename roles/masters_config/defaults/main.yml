@@ -1,0 +1,36 @@
+---
+# roles/masters_config/defaults/main.yml
+
+# Directory di configurazione RKE2 (doc: https://docs.rke2.io/install/ha)
+#   "The RKE2 config file needs to be created manually. You can do that by
+#    running `touch /etc/rancher/rke2/config.yaml` as a privileged user."
+rke2_config_dir: "/etc/rancher/rke2"
+rke2_config_file: "/etc/rancher/rke2/config.yaml"
+
+# Directory dei manifest auto-deploy (AddOn / HelmChartConfig)
+# doc: https://docs.rke2.io/install/packaged_components
+rke2_manifests_dir: "/var/lib/rancher/rke2/server/manifests"
+
+# Porta del supervisor su cui i server aggiuntivi si registrano.
+# doc RKE2 HA: "the rke2 server process listens on port 9345 for new nodes to register"
+rke2_supervisor_port: 9345
+
+# SAN del certificato TLS del server.
+# doc RKE2 HA: "To avoid certificate errors with the fixed registration address,
+# you should launch the server with the tls-san parameter set."
+rke2_tls_san: "{{ ([rancher_domain, rke2_registration_address]
+                   + (groups['masters'] | map('extract', hostvars, 'ansible_host') | list)
+                   + (groups['masters'] | list)) | reject('equalto', '') | unique | list }}"
+
+# Token di registrazione.
+# Vuoto = RKE2 ne genera uno da solo al primo avvio del server di bootstrap e lo
+# scrive in /var/lib/rancher/rke2/server/node-token; il role masters_bootstrap
+# lo legge da li' e lo passa ai server 2 e 3. Nessun segreto da scrivere a mano.
+# doc: https://docs.rke2.io/install/ha
+#   "If you do not specify a pre-shared secret, RKE2 will generate one and place
+#    it at /var/lib/rancher/rke2/server/node-token."
+rke2_token: ""
+
+rke2_server_node_taints: []
+rke2_extra_server_config: ""
+rke2_traefik_helmchartconfig_enabled: false

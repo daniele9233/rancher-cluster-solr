@@ -1,0 +1,44 @@
+---
+# roles/masters_helm_rancher_install/tasks/wait_traefik.yml
+#
+# RKE2 deploya rke2-traefik come AddOn/HelmChart nel namespace kube-system.
+# Il chart crea un DaemonSet e la IngressClass "traefik"
+# (ingressClass.enabled=true, ingressClass.name="traefik").
+# Prima di installare Rancher aspettiamo che sia effettivamente pronto,
+# altrimenti l'Ingress di Rancher resta senza controller.
+
+- name: Attendi la creazione della IngressClass di Traefik
+  command: "kubectl get ingressclass {{ rke2_traefik_ingress_class }}"
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: traefik_ingressclass
+  until: traefik_ingressclass.rc == 0
+  retries: "{{ traefik_ready_retries }}"
+  delay: "{{ traefik_ready_delay }}"
+  changed_when: false
+
+- name: Attendi che il DaemonSet rke2-traefik abbia almeno un pod pronto
+  shell: |
+    kubectl -n kube-system get daemonset rke2-traefik \
+      -o jsonpath='{.status.numberReady}'
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: traefik_ds_ready
+  until: traefik_ds_ready.rc == 0 and (traefik_ds_ready.stdout | int) > 0
+  retries: "{{ traefik_ready_retries }}"
+  delay: "{{ traefik_ready_delay }}"
+  changed_when: false
+
+- name: Stato di Traefik
+  shell: |
+    kubectl -n kube-system get daemonset rke2-traefik -o wide
+    echo "---"
+    kubectl get ingressclass
+  environment:
+    KUBECONFIG: /root/.kube/config
+  register: traefik_status
+  changed_when: false
+
+- name: Traefik pronto
+  debug:
+    var: traefik_status.stdout_lines

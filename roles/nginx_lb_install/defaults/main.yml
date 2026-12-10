@@ -1,0 +1,22 @@
+---
+# roles/nginx_lb_install/defaults/main.yml
+
+nginx_lb_packages:
+  - nginx
+  - libnginx-mod-stream
+
+nginx_lb_user: "www-data"
+nginx_lb_worker_processes: "auto"
+nginx_lb_worker_connections: 4096
+nginx_lb_worker_rlimit_nofile: 40000
+
+nginx_lb_stream_ports:
+  - { listen: 80,   backend: 80,   name: "rancher_http" }
+  - { listen: 443,  backend: 443,  name: "rancher_https" }
+  - { listen: 6443, backend: 6443, name: "kube_api" }
+  - { listen: 9345, backend: 9345, name: "rke2_supervisor" }
+
+nginx_lb_max_fails: 3
+nginx_lb_fail_timeout: "5s"
+nginx_lb_proxy_timeout: "10m"
+nginx_lb_proxy_connect_timeout: "5s"
