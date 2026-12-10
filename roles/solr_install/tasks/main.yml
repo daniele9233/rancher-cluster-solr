@@ -1,0 +1,116 @@
+---
+- name: Verifica accesso al cluster e disponibilità della classe Ingress
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_kube_context }}"
+      - get
+      - ingressclass
+      - "{{ solr_ingress_class }}"
+  check_mode: false
+  changed_when: false
+
+- name: Verifica il Secret TLS indicato per Solr
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_kube_context }}"
+      - "--namespace={{ solr_namespace }}"
+      - get
+      - secret
+      - "{{ solr_ingress_tls_secret }}"
+      - "-o=jsonpath={.type}"
+  register: solr_tls_secret_type
+  check_mode: false
+  changed_when: false
+  failed_when: solr_tls_secret_type.rc != 0 or solr_tls_secret_type.stdout != 'kubernetes.io/tls'
+  when: solr_ingress_tls_secret | length > 0
+
+- name: Registra il repository Helm di Apache Solr
+  kubernetes.core.helm_repository:
+    repo_name: apache-solr
+    repo_url: "{{ solr_chart_repository }}"
+
+- name: Installa Solr Operator e ZooKeeper Operator
+  kubernetes.core.helm:
+    release_name: solr-operator
+    chart_ref: apache-solr/solr-operator
+    chart_version: "{{ solr_chart_version }}"
+    release_namespace: "{{ solr_operator_namespace }}"
+    kubeconfig: "{{ solr_kubeconfig }}"
+    context: "{{ solr_kube_context }}"
+    create_namespace: true
+    wait: true
+    timeout: "{{ solr_wait_timeout }}"
+    atomic: true
+    release_values:
+      zookeeper-operator:
+        install: true
+
+- name: Attendi la registrazione delle CRD di SolrCloud e ZooKeeper
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_kube_context }}"
+      - wait
+      - "--for=condition=Established"
+      - "--timeout={{ solr_wait_timeout }}"
+      - crd/solrclouds.solr.apache.org
+      - crd/zookeeperclusters.zookeeper.pravega.io
+  changed_when: false
+
+- name: Installa SolrCloud con storage persistente e autenticazione Basic
+  kubernetes.core.helm:
+    release_name: solr
+    chart_ref: apache-solr/solr
+    chart_version: "{{ solr_chart_version }}"
+    release_namespace: "{{ solr_namespace }}"
+    kubeconfig: "{{ solr_kubeconfig }}"
+    context: "{{ solr_kube_context }}"
+    create_namespace: true
+    wait: true
+    timeout: "{{ solr_wait_timeout }}"
+    atomic: true
+    release_values:
+      replicas: "{{ solr_replicas | int }}"
+      dataStorage:
+        type: persistent
+        capacity: "{{ solr_storage_size }}"
+        persistent:
+          reclaimPolicy: Retain
+          pvc:
+            storageClassName: "{{ solr_storage_class }}"
+      solrOptions:
+        security:
+          authenticationType: Basic
+          probesRequireAuth: true
+
+- name: Attendi che le repliche Solr siano pronte
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_kube_context }}"
+      - "--namespace={{ solr_namespace }}"
+      - wait
+      - "--for=jsonpath={.status.readyReplicas}={{ solr_replicas }}"
+      - "--timeout={{ solr_wait_timeout }}"
+      - solrcloud/solr
+  changed_when: false
+
+- name: Pubblica Solr tramite Ingress HTTPS
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_kube_context }}"
+      - "--namespace={{ solr_namespace }}"
+      - apply
+      - -f
+      - "-"
+    stdin: "{{ lookup('ansible.builtin.template', 'ingress.yml.j2') }}"
+  register: solr_ingress_apply
+  changed_when: solr_ingress_apply.stdout is not search(' unchanged$')

@@ -35,3 +35,30 @@ ansible-playbook -i inventory.ini site.yml
 
 
 
+
+INSTALLAZIONE SOLRCLOUD SUL CLUSTER DOWNSTREAM
+
+Eseguire site-solr.yml dalla macchina con Helm 3.8+, kubectl, PyYAML,
+la collection Ansible kubernetes.core e un kubeconfig autorizzato a
+installare operatori e CRD. Il contesto predefinito è iacdevops, come
+cluster_name in group_vars/all.yml. Impostare solr_kube_context se il
+contesto nel kubeconfig ha un nome diverso.
+
+    ansible-playbook site-solr.yml -e solr_ingress_tls_secret=solr-tls
+
+Il ruolo installa i chart Apache Solr 0.10.0, Solr Operator con ZooKeeper
+Operator e SolrCloud con tre repliche e PVC da 20Gi per replica.
+Il cluster deve avere una StorageClass predefinita per ZooKeeper.
+Per i PVC Solr si può impostare solr_storage_class.
+
+Puntare il DNS di solr.app.inail-svil.almaviva.it al controller Ingress
+del cluster. La classe predefinita è traefik. Il Secret solr-tls
+dell'esempio deve già esistere nel namespace solr e contenere un
+certificato valido per quell'hostname. Se solr_ingress_tls_secret è
+vuota, l'Ingress usa il certificato predefinito del controller.
+Solr Operator genera le credenziali iniziali nel namespace solr.
+
+Verifica dopo il deployment:
+
+    kubectl --context iacdevops -n solr get solrcloud,pods,pvc,ingress
+    curl -u solr https://solr.app.inail-svil.almaviva.it/solr/admin/info/system

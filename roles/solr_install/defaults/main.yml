@@ -1,0 +1,16 @@
+---
+solr_kube_context: iacdevops
+solr_kubeconfig: "{{ lookup('ansible.builtin.env', 'KUBECONFIG') or lookup('ansible.builtin.env', 'HOME') ~ '/.kube/config' }}"
+
+solr_chart_repository: https://solr.apache.org/charts
+solr_chart_version: "0.10.0"
+solr_operator_namespace: solr-operator
+solr_namespace: solr
+solr_replicas: 3
+solr_storage_size: 20Gi
+solr_storage_class: ""
+solr_wait_timeout: 15m
+
+solr_ingress_host: solr.app.inail-svil.almaviva.it
+solr_ingress_class: traefik
+solr_ingress_tls_secret: ""

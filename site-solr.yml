@@ -1,0 +1,7 @@
+---
+- name: Installa SolrCloud sul cluster downstream
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - solr_install

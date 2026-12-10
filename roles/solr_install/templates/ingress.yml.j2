@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: solr
+spec:
+  ingressClassName: {{ solr_ingress_class | to_json }}
+  tls:
+    - hosts:
+        - {{ solr_ingress_host | to_json }}
+{% if solr_ingress_tls_secret %}
+      secretName: {{ solr_ingress_tls_secret | to_json }}
+{% endif %}
+  rules:
+    - host: {{ solr_ingress_host | to_json }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: solr-solrcloud-common
+                port:
+                  number: 80
