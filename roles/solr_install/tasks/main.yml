@@ -44,6 +44,43 @@
   failed_when: solr_tls_secret_type.rc != 0 or solr_tls_secret_type.stdout != 'kubernetes.io/tls'
   when: solr_ingress_tls_secret | length > 0
 
+- name: Controlla se i namespace Solr esistono
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_effective_context }}"
+      - get
+      - namespace
+      - "{{ item }}"
+      - --ignore-not-found
+      - -o
+      - name
+  loop: "{{ [solr_operator_namespace, solr_namespace] | unique }}"
+  register: solr_namespace_lookup
+  check_mode: false
+  changed_when: false
+
+- name: Crea i namespace Solr mancanti con i controlli di ammissione del cluster
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ solr_kubeconfig }}"
+      - "--context={{ solr_effective_context }}"
+      - create
+      - namespace
+      - "{{ item.item }}"
+  loop: "{{ solr_namespace_lookup.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stdout | length == 0
+  register: solr_namespace_create
+  until: solr_namespace_create.rc == 0 or '(AlreadyExists)' in solr_namespace_create.stderr
+  retries: 3
+  delay: 10
+  changed_when: solr_namespace_create.rc == 0
+  failed_when: solr_namespace_create.rc != 0 and '(AlreadyExists)' not in solr_namespace_create.stderr
+
 - name: Prepara Helm sul manager downstream
   ansible.builtin.import_tasks: helm.yml
 
@@ -62,7 +99,6 @@
     release_namespace: "{{ solr_operator_namespace }}"
     kubeconfig: "{{ solr_kubeconfig }}"
     context: "{{ solr_effective_context }}"
-    create_namespace: true
     wait: true
     timeout: "{{ solr_wait_timeout }}"
     atomic: true
@@ -92,7 +128,6 @@
     release_namespace: "{{ solr_namespace }}"
     kubeconfig: "{{ solr_kubeconfig }}"
     context: "{{ solr_effective_context }}"
-    create_namespace: true
     wait: true
     timeout: "{{ solr_wait_timeout }}"
     atomic: true

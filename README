@@ -67,3 +67,18 @@ Verifica dopo il deployment dal manager downstream:
 
     sudo kubectl --kubeconfig /etc/rancher/rke2/rke2.yaml -n solr get solrcloud,pods,pvc,ingress
     curl -u solr https://solr.app.inail-svil.almaviva.it/solr/admin/info/system
+
+Se Kubernetes restituisce un timeout per il webhook
+rancher.cattle.io.namespaces.create-non-kubesystem, controllare il servizio
+Rancher sul manager downstream prima di rilanciare il playbook:
+
+    export KUBECONFIG=/etc/rancher/rke2/rke2.yaml
+    kubectl -n cattle-system get deployments,pods,services
+    kubectl -n cattle-system get endpointslices -l kubernetes.io/service-name=rancher-webhook -o wide
+    kubectl -n cattle-system logs deployment/rancher-webhook --tail=80
+    kubectl create namespace solr-webhook-check --dry-run=server -o name
+
+Il dry run verifica l'ammissione senza creare il namespace. Se il Service
+ha endpoint pronti ma il dry run va ancora in timeout, controllare dal
+control plane downstream la connettività verso il webhook tramite la
+rete dei Service e dei Pod. Dopo il ripristino, rilanciare site-solr.yml.
